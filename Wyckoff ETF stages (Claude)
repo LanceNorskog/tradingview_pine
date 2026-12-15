@@ -1,0 +1,119 @@
+//@version=6
+// ETF Stage Cycle — four rules on WEEKLY closing prices
+//
+//  1. MARKUP        starts on a new 20-week closing high.
+//  2. DISTRIBUTION  starts when an ETF in Markup closes a week below its 30-week SMA,
+//                   or goes 13 weeks without a new 20-week closing high.
+//  3. MARKDOWN      starts on a new 20-week closing low.
+//  4. ACCUMULATION  starts when an ETF in Markdown closes a week above its 30-week SMA,
+//                   or goes 13 weeks without a new 20-week closing low.
+//  Accumulation / Distribution persist until a new 20-week closing high or low.
+//
+// Works on any chart timeframe: all logic is computed on the weekly series.
+// The current (unfinished) week is provisional until that weekly bar closes.
+
+indicator("ETF Stage Cycle (Weekly Closes)", shorttitle = "ETF Stages", overlay = true, max_labels_count = 500)
+
+// ───────── Inputs ─────────
+hiLoLen    = input.int(20, "New high/low lookback (weeks)", minval = 2)
+smaLen     = input.int(30, "SMA length (weeks)", minval = 1)
+stallLen   = input.int(13, "Weeks without new high/low", minval = 1)
+
+showBg     = input.bool(true,  "Color background by stage", group = "Display")
+bgTransp   = input.int(85,     "Background transparency", minval = 0, maxval = 100, group = "Display")
+showSma    = input.bool(true,  "Plot 30-week SMA", group = "Display")
+showLabels = input.bool(true,  "Label stage changes", group = "Display")
+showTable  = input.bool(true,  "Show status table", group = "Display")
+
+colAcc  = input.color(color.rgb(41, 98, 255),  "Accumulation", group = "Colors")
+colUp   = input.color(color.rgb(0, 160, 90),   "Markup",       group = "Colors")
+colDist = input.color(color.rgb(255, 152, 0),  "Distribution", group = "Colors")
+colDown = input.color(color.rgb(220, 40, 40),  "Markdown",     group = "Colors")
+
+// Stage codes
+const int NONE = 0
+const int ACC  = 1
+const int UP   = 2
+const int DIST = 3
+const int DOWN = 4
+
+// ───────── Weekly state machine ─────────
+f_stage(int hl, int sl, int stall) =>
+    var int st      = 0
+    var int inStage = 0
+
+    float sma   = ta.sma(close, sl)
+    float hh    = ta.highest(close, hl)
+    float ll    = ta.lowest(close, hl)
+    bool  newHi = not na(hh) and close >= hh     // new 20-week closing high
+    bool  newLo = not na(ll) and close <= ll     // new 20-week closing low
+    int   wkHi  = nz(ta.barssince(newHi), 0)     // weeks since last new high
+    int   wkLo  = nz(ta.barssince(newLo), 0)     // weeks since last new low
+
+    int prev = st
+    if newHi and not newLo
+        st := UP
+    else if newLo and not newHi
+        st := DOWN
+    else if st == UP and ((not na(sma) and close < sma) or wkHi >= stall)
+        st := DIST
+    else if st == DOWN and ((not na(sma) and close > sma) or wkLo >= stall)
+        st := ACC
+    // ACC and DIST simply persist until a new high or low
+
+    inStage := st != prev ? 0 : inStage + 1
+    [st, sma, inStage, newHi, newLo]
+
+[stage, sma30, weeksInStage, wNewHi, wNewLo] = request.security(syminfo.tickerid, "W", f_stage(hiLoLen, smaLen, stallLen), lookahead = barmerge.lookahead_off)
+
+// ───────── Helpers ─────────
+f_name(int s) =>
+    switch s
+        ACC  => "Accumulation"
+        UP   => "Markup"
+        DIST => "Distribution"
+        DOWN => "Markdown"
+        => "Undetermined"
+
+f_col(int s) =>
+    switch s
+        ACC  => colAcc
+        UP   => colUp
+        DIST => colDist
+        DOWN => colDown
+        => color.gray
+
+// ───────── Plots ─────────
+bgcolor(showBg and stage != NONE ? color.new(f_col(stage), bgTransp) : na, title = "Stage background")
+plot(showSma ? sma30 : na, "30-week SMA", color = color.new(f_col(stage), 0), linewidth = 2, style = plot.style_stepline)
+
+bool changed = stage != stage[1] and stage != NONE
+
+if showLabels and changed
+    bool below = stage == UP or stage == ACC
+    label.new(bar_index, below ? low : high, f_name(stage),
+         style     = below ? label.style_label_up : label.style_label_down,
+         color     = f_col(stage),
+         textcolor = color.white,
+         size      = size.small)
+
+// ───────── Status table ─────────
+var table tbl = table.new(position.top_right, 2, 3, border_width = 1)
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, "Stage",          text_color = color.white, bgcolor = color.new(color.black, 20))
+    table.cell(tbl, 1, 0, f_name(stage),    text_color = color.white, bgcolor = f_col(stage))
+    table.cell(tbl, 0, 1, "Weeks in stage", text_color = color.white, bgcolor = color.new(color.black, 20))
+    table.cell(tbl, 1, 1, str.tostring(weeksInStage), text_color = color.white, bgcolor = color.new(color.black, 20))
+    table.cell(tbl, 0, 2, "Close vs 30w SMA", text_color = color.white, bgcolor = color.new(color.black, 20))
+    string rel = na(sma30) ? "n/a" : str.tostring((close / sma30 - 1) * 100, "#.##") + "%"
+    table.cell(tbl, 1, 2, rel, text_color = color.white, bgcolor = color.new(color.black, 20))
+
+// ───────── Alerts ─────────
+alertcondition(changed and stage == UP,   "Markup started",       "{{ticker}} entered MARKUP (new 20-week closing high)")
+alertcondition(changed and stage == DIST, "Distribution started", "{{ticker}} entered DISTRIBUTION")
+alertcondition(changed and stage == DOWN, "Markdown started",     "{{ticker}} entered MARKDOWN (new 20-week closing low)")
+alertcondition(changed and stage == ACC,  "Accumulation started", "{{ticker}} entered ACCUMULATION")
+alertcondition(changed,                   "Any stage change",     "{{ticker}} changed stage")
+
+if changed
+    alert(syminfo.ticker + " entered " + f_name(stage), alert.freq_once_per_bar_close)
